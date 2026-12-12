@@ -105,7 +105,13 @@ def _trace_outputs(outputs) -> dict:
             {
                 "page_content": c.get("text", ""),
                 "type": "Document",
-                "metadata": {"source": c.get("source"), "score": c.get("score")},
+                "metadata": {
+                    "source": c.get("source"),
+                    "score": c.get("score"),
+                    "chunk_id": c.get("chunk_id"),
+                    "page_start": c.get("page_start"),
+                    "page_end": c.get("page_end"),
+                },
             }
             for c in items
         ]
@@ -128,6 +134,18 @@ class LegalRetriever:
         self.index = faiss.read_index(VECTOR_STORE)
         with open(CHUNKS_STORE, "rb") as f:
             self.chunks = pickle.load(f)
+
+        # Backward compatibility: an index built by the old ingest.py has no
+        # chunk IDs. Give each chunk a positional ID so evals still work, and
+        # warn so you know to re-run ingest.py.
+        legacy = 0
+        for i, chunk in enumerate(self.chunks):
+            chunk.setdefault("faiss_id", i)
+            if "chunk_id" not in chunk:
+                chunk["chunk_id"] = f"legacy-{i:05d}"
+                legacy += 1
+        if legacy:
+            print(f"⚠️  {legacy:,} chunks have no stable chunk_id — run `python ingest.py` to rebuild the index.")
 
         self.model = SentenceTransformer(EMBEDDING_MODEL)
         self._bm25_corpus_tokens = [_tokenize(c["text"]) for c in self.chunks]
@@ -172,6 +190,7 @@ class LegalRetriever:
             if num:
                 requested_sections.add(num.lstrip("0") or "0")
 
+        boosted = np.zeros(n, dtype=bool)
         if requested_sections:
             number_match_indices = [i for i in range(n) if requested_sections & self._chunk_sections[i]]
 
@@ -182,9 +201,11 @@ class LegalRetriever:
                 if act_and_number_match_indices:
                     for i in act_and_number_match_indices:
                         combined[i] += self.SECTION_MATCH_BOOST
+                        boosted[i] = True
             else:
                 for i in number_match_indices:
                     combined[i] += self.SECTION_MATCH_BOOST
+                    boosted[i] = True
 
         # 5. Take top_k by combined score
         top_k = min(top_k, n)
@@ -198,6 +219,16 @@ class LegalRetriever:
                 "text": chunk["text"],
                 "source": chunk["source"],
                 "score": round(float(combined[idx]), 4),
+                # ── identity + metadata (used by evals; ignored by chatbot.py) ──
+                "chunk_id": chunk.get("chunk_id"),
+                "faiss_id": int(chunk.get("faiss_id", idx)),
+                "page_start": chunk.get("page_start"),
+                "page_end": chunk.get("page_end"),
+                "score_breakdown": {
+                    "vector": round(float(vector_scores[idx]), 4),
+                    "bm25": round(float(bm25_scores[idx]), 4),
+                    "section_boost": bool(boosted[idx]),
+                },
             })
 
         return results
@@ -213,5 +244,8 @@ if __name__ == "__main__":
         print(f"❓ Question: {question}")
         results = retriever.retrieve(question)
         for i, result in enumerate(results, 1):
-            print(f"📌 Result {i} | Source: {result['source']} | Score: {result['score']}")
+            pages = f"p.{result['page_start']}" if result.get("page_start") else "p.?"
+            if result.get("page_end") and result.get("page_end") != result.get("page_start"):
+                pages += f"-{result['page_end']}"
+            print(f"📌 Result {i} | {result['chunk_id']} | {result['source']} {pages} | Score: {result['score']}")
             print(f"   {result['text'][:200]}...\n")

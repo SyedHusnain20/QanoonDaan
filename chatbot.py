@@ -4,6 +4,9 @@ Pakistani Legal Advisory RAG Chatbot
 """
 import json
 import re
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from groq import Groq, RateLimitError
 from langsmith import traceable, get_current_run_tree
 from retriever import LegalRetriever, _act_matches_source
@@ -77,6 +80,90 @@ def strip_foreign_script(text: str) -> str:
     return cleaned.strip()
 
 # ─── LLM Helper ──────────────────────────────────────────────────────────────
+# ─── Eval / Debug Trace ──────────────────────────────────────────────────────
+# When get_legal_answer(..., debug=True) is used, a collector dict is stored in
+# a ContextVar. Pipeline stages write into it through _debug_set(); every Groq
+# call records latency + token usage. With debug=False the collector is None and
+# all of these helpers are no-ops, so production behaviour is unchanged.
+DEBUG_SCHEMA_VERSION = 1
+_EVAL_TRACE: ContextVar[dict | None] = ContextVar("qanoondaan_eval_trace", default=None)
+_STAGE: ContextVar[str] = ContextVar("qanoondaan_stage", default="unknown")
+
+def _debug_set(key: str, value) -> None:
+    trace = _EVAL_TRACE.get()
+    if trace is not None:
+        trace[key] = value
+
+def _snap(chunks: list[dict]) -> list[dict]:
+    """Copy a chunk list (the pipeline mutates its list later, e.g. retry append)."""
+    return [dict(c) for c in chunks]
+
+@contextmanager
+def _stage(name: str):
+    """Label every Groq call made inside the block, and time the whole block."""
+    token = _STAGE.set(name)
+    t0 = time.perf_counter()
+    try:
+        yield
+    finally:
+        _STAGE.reset(token)
+        trace = _EVAL_TRACE.get()
+        if trace is not None:
+            elapsed = (time.perf_counter() - t0) * 1000
+            timings = trace["timings_ms"]
+            timings[name] = round(timings.get(name, 0.0) + elapsed, 1)
+
+def _record_llm_call(latency_ms: float, usage, temperature: float, max_tokens: int, error: str | None = None) -> None:
+    trace = _EVAL_TRACE.get()
+    if trace is None:
+        return
+    trace["llm_calls"].append({
+        "stage": _STAGE.get(),
+        "model": GROQ_MODEL,
+        "latency_ms": round(latency_ms, 1),
+        "prompt_tokens": getattr(usage, "prompt_tokens", None),
+        "completion_tokens": getattr(usage, "completion_tokens", None),
+        "total_tokens": getattr(usage, "total_tokens", None),
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "error": error,
+    })
+
+def _new_eval_trace(question: str, history: list[dict]) -> dict:
+    return {
+        "schema_version": DEBUG_SCHEMA_VERSION,
+        "question": question,
+        "history_turns_given": len(history),
+        "language": None,
+        "classification": None,
+        "outcome": None,            # answered | short_circuit_<type> | no_context_fallback | section_not_found | rate_limited
+        "retrieval_query": None,
+        "top_k": None,
+        "retrieved": [],            # first retrieval pass (chunks as returned by the retriever)
+        "retry": None,              # section-lookup fallback retry: {query, missing_sections, chunks}
+        "contexts": [],             # chunks actually shown to the generator (after retry + act filtering)
+        "generation_prompt": None,
+        "answer_first_pass": None,  # only set if the script-purity retry fired
+        "script_retry": False,
+        "script_stripped": False,
+        "timings_ms": {},
+        "llm_calls": [],
+        "usage": {},
+        "error": None,
+    }
+
+def _finalize_usage(trace: dict) -> None:
+    calls = trace["llm_calls"]
+    def total(key):
+        vals = [c[key] for c in calls if c.get(key) is not None]
+        return sum(vals) if vals else None
+    trace["usage"] = {
+        "llm_calls": len(calls),
+        "prompt_tokens": total("prompt_tokens"),
+        "completion_tokens": total("completion_tokens"),
+        "total_tokens": total("total_tokens"),
+    }
+
 def _tag_trace(**metadata) -> None:
     """Attach metadata to the current LangSmith run (no-op when tracing is off)."""
     run = get_current_run_tree()
@@ -90,6 +177,7 @@ def _tag_trace(**metadata) -> None:
 )
 def _chat_completion(messages: list[dict], temperature: float = 0.2, max_tokens: int = 1024) -> str:
     """Single traced entry point for every Groq call in the pipeline."""
+    t0 = time.perf_counter()
     try:
         response = client.chat.completions.create(
             model=GROQ_MODEL,
@@ -97,9 +185,11 @@ def _chat_completion(messages: list[dict], temperature: float = 0.2, max_tokens:
             temperature=temperature,
             max_tokens=max_tokens,
         )
-        return response.choices[0].message.content.strip()
     except RateLimitError:
+        _record_llm_call((time.perf_counter() - t0) * 1000, None, temperature, max_tokens, error="rate_limit")
         raise GroqRateLimitError(RATE_LIMIT_MESSAGE)
+    _record_llm_call((time.perf_counter() - t0) * 1000, getattr(response, "usage", None), temperature, max_tokens)
+    return response.choices[0].message.content.strip()
 
 def _call_groq(system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 1024) -> str:
     return _chat_completion(
@@ -299,26 +389,63 @@ USER QUESTION:
 YOUR ANSWER:"""
 
 # ─── Main Pipeline ───────────────────────────────────────────────────────────
-def get_legal_answer(question: str, history: list[dict] | None = None) -> dict:
+def get_legal_answer(question: str, history: list[dict] | None = None, debug: bool = False) -> dict:
+    """
+    Answer a legal question.
+
+    debug=False (default, used by the web app): returns
+        {"answer", "sources", "disclaimer"}  — exactly as before.
+
+    debug=True (used by evals): returns the same three keys plus a "debug" dict
+        with the classification, retrieved + final contexts (with chunk IDs, pages
+        and scores), outcome, per-stage timings and per-call token usage.
+    """
+    history = history or []
+
+    if not debug:
+        try:
+            return _get_legal_answer_internal(question, history=history)
+        except GroqRateLimitError:
+            print("⚠️ Groq rate limit hit — returning user-facing fallback.")
+            return {
+                "answer": RATE_LIMIT_MESSAGE,
+                "sources": [],
+                "disclaimer": DISCLAIMER,
+            }
+
+    trace = _new_eval_trace(question, history)
+    token = _EVAL_TRACE.set(trace)
+    t0 = time.perf_counter()
     try:
-        return _get_legal_answer_internal(question, history=history or [])
-    except GroqRateLimitError:
-        print("⚠️ Groq rate limit hit — returning user-facing fallback.")
-        return {
-            "answer": RATE_LIMIT_MESSAGE,
-            "sources": [],
-            "disclaimer": DISCLAIMER,
-        }
+        try:
+            result = _get_legal_answer_internal(question, history=history)
+        except GroqRateLimitError:
+            print("⚠️ Groq rate limit hit — returning user-facing fallback.")
+            trace["outcome"] = "rate_limited"
+            trace["error"] = "groq_rate_limit"
+            result = {
+                "answer": RATE_LIMIT_MESSAGE,
+                "sources": [],
+                "disclaimer": DISCLAIMER,
+            }
+    finally:
+        trace["timings_ms"]["total"] = round((time.perf_counter() - t0) * 1000, 1)
+        _EVAL_TRACE.reset(token)
+    _finalize_usage(trace)
+    return {**result, "debug": trace}
 
 @traceable(run_type="chain", name="qanoondaan_pipeline")
 def _get_legal_answer_internal(question: str, history: list[dict] | None = None) -> dict:
     # 1. Classify & Translate
-    classification = classify_and_translate(question)
+    with _stage("classify"):
+        classification = classify_and_translate(question)
     query_type = classification["query_type"]
     english_question = classification["translated_question"]
     requested_sections = classification["sections"]
     requested_act = classification["act"]
     legal_concepts = classification["legal_concepts"]
+    _debug_set("classification", dict(classification))
+    _debug_set("language", detect_language(question))
     _tag_trace(
         query_type=query_type,
         language=detect_language(question),
@@ -331,8 +458,11 @@ def _get_legal_answer_internal(question: str, history: list[dict] | None = None)
     # 2a. Short-circuit
     if query_type in ("greeting", "off_topic", "harmful", "ambiguous"):
         _tag_trace(outcome=f"short_circuit_{query_type}")
+        _debug_set("outcome", f"short_circuit_{query_type}")
+        with _stage("short_circuit"):
+            reply = short_circuit_reply(question, query_type)
         return {
-            "answer": short_circuit_reply(question, query_type),
+            "answer": reply,
             "sources": [],
             "disclaimer": DISCLAIMER,
         }
@@ -347,7 +477,11 @@ def _get_legal_answer_internal(question: str, history: list[dict] | None = None)
         retrieval_query = english_question
 
     effective_top_k = max(TOP_K, 8) if query_type == "section_lookup" else max(TOP_K, 5)
-    chunks = retriever.retrieve(retrieval_query, top_k=effective_top_k, act_hint=requested_act)
+    _debug_set("retrieval_query", retrieval_query)
+    _debug_set("top_k", effective_top_k)
+    with _stage("retrieve"):
+        chunks = retriever.retrieve(retrieval_query, top_k=effective_top_k, act_hint=requested_act)
+    _debug_set("retrieved", _snap(chunks))
 
     # 2c. Fallback retry for section lookups
     if query_type == "section_lookup" and requested_sections:
@@ -356,7 +490,13 @@ def _get_legal_answer_internal(question: str, history: list[dict] | None = None)
             fallback_query = " ".join(f"Section {s}" for s in still_missing)
             if requested_act:
                 fallback_query += f" {requested_act}"
-            retry_chunks = retriever.retrieve(fallback_query, top_k=effective_top_k, act_hint=requested_act)
+            with _stage("retrieve_retry"):
+                retry_chunks = retriever.retrieve(fallback_query, top_k=effective_top_k, act_hint=requested_act)
+            _debug_set("retry", {
+                "query": fallback_query,
+                "missing_sections": still_missing,
+                "chunks": _snap(retry_chunks),
+            })
             seen = {(c["source"], c["text"]) for c in chunks}
             for c in retry_chunks:
                 if (c["source"], c["text"]) not in seen:
@@ -364,14 +504,20 @@ def _get_legal_answer_internal(question: str, history: list[dict] | None = None)
 
     if not chunks:
         _tag_trace(outcome="no_context_fallback")
-        return {"answer": no_context_fallback_reply(question), "sources": [], "disclaimer": DISCLAIMER}
+        _debug_set("outcome", "no_context_fallback")
+        with _stage("fallback_reply"):
+            reply = no_context_fallback_reply(question)
+        return {"answer": reply, "sources": [], "disclaimer": DISCLAIMER}
 
     # 3. Act-Aware Post-Retrieval Filtering
     if query_type == "section_lookup" and requested_sections:
         found = [s for s in requested_sections if section_found_in_chunks(s, chunks, act_hint=requested_act)]
         if not found:
             _tag_trace(outcome="section_not_found")
-            return {"answer": section_not_found_reply(question, requested_sections, requested_act), "sources": [], "disclaimer": DISCLAIMER}
+            _debug_set("outcome", "section_not_found")
+            with _stage("fallback_reply"):
+                reply = section_not_found_reply(question, requested_sections, requested_act)
+            return {"answer": reply, "sources": [], "disclaimer": DISCLAIMER}
 
         if requested_act:
             # Match bare numbers at the start of a line too (e.g. "365. Whoever...")
@@ -395,10 +541,15 @@ def _get_legal_answer_internal(question: str, history: list[dict] | None = None)
             chunks = [c for c in chunks if _chunk_is_safe_to_keep(c)]
             if not chunks:
                 _tag_trace(outcome="section_not_found")
-                return {"answer": section_not_found_reply(question, requested_sections, requested_act), "sources": [], "disclaimer": DISCLAIMER}
+                _debug_set("outcome", "section_not_found")
+                with _stage("fallback_reply"):
+                    reply = section_not_found_reply(question, requested_sections, requested_act)
+                return {"answer": reply, "sources": [], "disclaimer": DISCLAIMER}
 
     # 4. Build prompt & generate answer
     prompt = build_prompt(question, chunks, requested_sections=requested_sections, asked_act=requested_act)
+    _debug_set("contexts", _snap(chunks))
+    _debug_set("generation_prompt", prompt)
 
     # Inject last 5 turns of history into the messages for context
     MAX_HISTORY = 5
@@ -409,15 +560,16 @@ def _get_legal_answer_internal(question: str, history: list[dict] | None = None)
         if turn.get("role") in ("user", "assistant") and turn.get("content")
     ]
 
-    answer = _chat_completion(
-        [
-            {"role": "system", "content": ANSWER_SYSTEM_PROMPT},
-            *history_messages,
-            {"role": "user", "content": prompt},
-        ],
-        temperature=0.2,
-        max_tokens=1024,
-    )
+    with _stage("generate"):
+        answer = _chat_completion(
+            [
+                {"role": "system", "content": ANSWER_SYSTEM_PROMPT},
+                *history_messages,
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.2,
+            max_tokens=1024,
+        )
 
     # 5. Script Purity Safety Net
     script_retry = False
@@ -425,13 +577,15 @@ def _get_legal_answer_internal(question: str, history: list[dict] | None = None)
     if contains_foreign_script(answer):
         print("⚠️ Foreign-script contamination detected — regenerating once.")
         script_retry = True
+        _debug_set("answer_first_pass", answer)
         retry_messages = [
             {"role": "system", "content": ANSWER_SYSTEM_PROMPT},
             {"role": "user", "content": prompt},
             {"role": "assistant", "content": answer},
             {"role": "user", "content": "Your previous response contained characters from a non-Urdu script. Rewrite the ENTIRE answer using ONLY correct script characters."}
         ]
-        answer = _chat_completion(retry_messages, temperature=0.0, max_tokens=1024)
+        with _stage("script_retry"):
+            answer = _chat_completion(retry_messages, temperature=0.0, max_tokens=1024)
 
         if contains_foreign_script(answer):
             print("⚠️ Still contaminated after retry — stripping foreign characters.")
@@ -440,6 +594,9 @@ def _get_legal_answer_internal(question: str, history: list[dict] | None = None)
 
     # 6. Collect sources and return
     sources = list(dict.fromkeys(chunk["source"] for chunk in chunks))
+    _debug_set("outcome", "answered")
+    _debug_set("script_retry", script_retry)
+    _debug_set("script_stripped", script_stripped)
     _tag_trace(
         outcome="answered",
         num_chunks=len(chunks),
